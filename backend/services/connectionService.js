@@ -705,7 +705,7 @@ async function cancelConnection(userId, connectionId) {
   const cancelled = await ConnectionRequest.findOneAndUpdate(
     { _id: conn._id, status: 'PENDING' },
     { $set: { status: 'CANCELLED' } },
-    { new: true }
+    { returnDocument: 'after' }
   );
   if (!cancelled) throw new AppError(409, 'Connection request is already closed', 'CONNECTION_CLOSED');
   return cancelled;

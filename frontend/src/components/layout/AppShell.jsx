@@ -88,7 +88,7 @@ export function AppShell({
                 type="button"
                 onClick={() =>
                   openAuthModal({
-                    reason: 'Sign in with your email and mobile number to create requests or join groups.',
+                    reason: 'Sign in with your email to create requests or join groups.',
                   })
                 }
                 className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 to-teal-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs shadow-emerald-600/20 transition-all hover:from-emerald-700 hover:to-teal-700"

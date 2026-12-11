@@ -244,6 +244,7 @@ async function startJourney(userId, payload = {}) {
 
   emitToGroup(groupId, 'chat:message', result.systemMessage);
   emitToGroup(groupId, 'journey:started', {
+    journeyId: String(hydratedJourney._id),
     groupId: String(groupId),
   });
   const groupEvent = {
@@ -306,7 +307,7 @@ async function updateMemberLocation(userId, journeyId, payload = {}) {
       'memberLocations.userId': userId,
     },
     { $set: setFields },
-    { new: true }
+    { returnDocument: 'after' }
   );
 
   if (!updated) {
@@ -326,7 +327,7 @@ async function updateMemberLocation(userId, journeyId, payload = {}) {
           },
         },
       },
-      { new: true }
+      { returnDocument: 'after' }
     );
   }
 
@@ -334,7 +335,7 @@ async function updateMemberLocation(userId, journeyId, payload = {}) {
     updated = await Journey.findOneAndUpdate(
       { _id: journey._id, status: 'IN_PROGRESS', 'memberLocations.userId': userId },
       { $set: setFields },
-      { new: true }
+      { returnDocument: 'after' }
     );
   }
 

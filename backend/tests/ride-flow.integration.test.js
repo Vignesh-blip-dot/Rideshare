@@ -7,6 +7,7 @@ const { User, TravelRequest, TravelGroup, Journey } = require('../models');
 const groupService = require('../services/groupService');
 const journeyService = require('../services/journeyService');
 const tokenService = require('../services/tokenService');
+const otpService = require('../services/otpService');
 
 const testUri = process.env.RIDESHARE_TEST_MONGO_URI;
 test('email session renewal and ride lifecycle on a MongoDB replica set', { skip: !testUri }, async () => {
@@ -15,15 +16,29 @@ test('email session renewal and ride lifecycle on a MongoDB replica set', { skip
   uri.pathname = '/rideshare_test_' + crypto.randomBytes(8).toString('hex');
   process.env.MONGO_URI = uri.toString();
   try {
+    await mongoose.connect(process.env.MONGO_URI, { autoIndex: false });
+    await User.collection.createIndex(
+      { phone: 1 },
+      { unique: true, name: 'unique_optional_phone', partialFilterExpression: { phone: { $type: 'string' } } }
+    );
+    await TravelRequest.collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+    await mongoose.disconnect();
+
     await connectDB();
+    const target = 'otp-rider@example.test';
+    const challenge = await otpService.requestOtp({ target, channel: 'email' });
+    assert.match(challenge.devOtp, /^\d{6}$/);
+    assert.equal(await otpService.verifyOtp({ target, channel: 'email', otp: challenge.devOtp }), true);
     const indexes = await TravelRequest.collection.indexes();
     assert.equal(indexes.some((index) => index.key.expiresAt && index.expireAfterSeconds !== undefined), false);
 
     const [organizer, passenger] = await User.create([
       { name: 'Demo Organizer', email: 'organizer@example.test', emailVerified: true, phone: '+919000000001', profileCompleted: true },
-      { name: 'Demo Passenger', email: 'passenger@example.test', emailVerified: true, phone: '+919000000002', profileCompleted: true },
+      { name: 'Demo Passenger', email: 'passenger@example.test', emailVerified: true, phone: '+919000000001', profileCompleted: true },
     ]);
     assert.equal(organizer.phoneVerified, false);
+    assert.equal(passenger.phoneVerified, false);
+    assert.equal(passenger.phone, organizer.phone);
     const session = await tokenService.issueAuthTokens(organizer);
     const renewed = await tokenService.rotateRefreshToken(session.refreshToken);
     assert.equal(tokenService.verifyAccessToken(renewed.accessToken).sub, String(organizer._id));

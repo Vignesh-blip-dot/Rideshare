@@ -234,7 +234,7 @@ function RideshareApp() {
 
     const handleJourneyStarted = (payload = {}) => {
       syncUserTravelState();
-      const eventKey = `jstart:${payload.journey?._id || payload.groupId || ''}`;
+      const eventKey = `jstart:${payload.journeyId || payload.groupId || ''}`;
       if (!markSeen(eventKey)) return;
       showToast({
         type: 'success',
@@ -247,7 +247,7 @@ function RideshareApp() {
 
     const handleJourneyCompleted = (payload = {}) => {
       syncUserTravelState();
-      const eventKey = `jdone:${payload.journey?._id || payload.groupId || ''}`;
+      const eventKey = `jdone:${payload.journeyId || payload.groupId || ''}`;
       if (!markSeen(eventKey)) return;
       showToast({
         type: 'success',
@@ -258,7 +258,7 @@ function RideshareApp() {
 
     const handleJourneyCancelled = (payload = {}) => {
       syncUserTravelState();
-      const eventKey = `jcan:${payload.journey?._id || payload.groupId || ''}`;
+      const eventKey = `jcan:${payload.journeyId || payload.groupId || ''}`;
       if (!markSeen(eventKey)) return;
       showToast({
         type: 'info',

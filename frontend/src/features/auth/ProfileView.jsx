@@ -46,7 +46,7 @@ export function ProfileView({ activeRequest, onRequestChanged, onNavigate }) {
             {partialAccount ? 'Finish verifying your account' : 'Browsing as a guest'}
           </h1>
           <p className="mt-1 text-xs text-slate-500">
-            Sign in with your email and mobile number to create ride requests, join groups, and
+            Sign in with your email to create ride requests, join groups, and
             use group chat.
           </p>
           <Button
@@ -54,7 +54,7 @@ export function ProfileView({ activeRequest, onRequestChanged, onNavigate }) {
             size="lg"
             onClick={() =>
               openAuthModal({
-                reason: 'Sign in with your email and mobile number to join or host rides.',
+                reason: 'Sign in with your email to join or host rides.',
               })
             }
           >

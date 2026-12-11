@@ -152,7 +152,7 @@ async function verifyOtp(inputOrTarget, maybeOtp) {
     const updated = await OtpChallenge.findOneAndUpdate(
       currentChallenge,
       { $inc: { attempts: 1 } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     const remaining = Math.max(0, authConfig.otpMaxAttempts - (updated?.attempts ?? authConfig.otpMaxAttempts));
     throw new AppError(401, 'Invalid OTP code', 'OTP_MISMATCH', {

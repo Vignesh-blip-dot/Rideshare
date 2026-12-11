@@ -241,8 +241,8 @@ export function SosModal({
       await journeyApi.sendSos(journey._id, hasCoords ? { coordinates: coords } : {});
       showToast({
         type: 'error',
-        title: 'SOS alert sent to group',
-        message: 'All riders in your journey have been notified immediately.',
+        title: 'SOS saved in group chat',
+        message: 'Online riders may see an alert. Delivery is unconfirmed. Use the call button if you need emergency services.',
       });
       onClose?.();
     } catch (error) {
@@ -257,7 +257,7 @@ export function SosModal({
       open={open}
       onClose={onClose}
       title="Emergency SOS"
-      subtitle="Call emergency services immediately or alert everyone in your ride group."
+      subtitle="Call emergency services or post an alert in your ride group."
     >
       <div className="space-y-4">
         {/* Immediate 112 calling: single tap, never gated behind confirmation */}
@@ -298,7 +298,7 @@ export function SosModal({
             <div className="text-xs text-[#7f1d1d]">
               <p className="font-bold">Alert journey group</p>
               <p className="mt-0.5 leading-relaxed">
-                Sends a high-priority SOS banner and your latest coordinates (if available) to all riders in this group.
+                Posts an SOS with available coordinates to group chat and sends an in-app alert to connected riders. The SOS does not call emergency services or send SMS.
               </p>
             </div>
           </div>
