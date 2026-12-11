@@ -77,6 +77,8 @@ async function revokeShareLinks(req, res) {
 }
 
 async function getSharedTrip(req, res) {
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Robots-Tag', 'noindex, nofollow');
   const trip = await journeyService.getSharedTripByToken(req.params.token);
 
   res.status(200).json({

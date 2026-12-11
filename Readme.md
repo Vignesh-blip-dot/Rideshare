@@ -1,6 +1,6 @@
 # Rideshare V1
 
-A mobile-first MERN ride-coordination application where travelers heading in the same direction can browse available groups as guests, verify via phone OTP, create travel requests, match and mutually accept group connections, chat in real time, and coordinate live journeys.
+A mobile-first MERN ride-coordination application where travelers heading in the same direction can browse available groups as guests, verify via email OTP, create travel requests, match and mutually accept group connections, chat in real time, and coordinate live journeys.
 
 ---
 
@@ -14,13 +14,28 @@ A mobile-first MERN ride-coordination application where travelers heading in the
 ## Local Setup
 
 ### Prerequisites
-- Node.js 18+
-- MongoDB 6.0+ (required for `$in` in partial unique indexes)
+- Node.js 24 LTS
+- MongoDB 6.0+ running as a replica set, or an Atlas cluster. Rideshare uses transactions for bookings and trip changes.
+
+For local development, start MongoDB with a fresh data directory and initialize a single-node replica set.
+
+```powershell
+New-Item -ItemType Directory -Path .mongo -Force
+mongod --dbpath .mongo --replSet rs0 --bind_ip 127.0.0.1 --port 27017
+```
+
+Leave that process running and initialize the replica set in another terminal.
+
+```powershell
+mongosh --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+```
+
+If deploying over an existing database, back it up first. The updated backend removes the old TTL indexes on travel and connection requests when it starts. Requests that MongoDB already deleted can only be recovered from backups. Set `MONGO_URI` to the replica set connection string and allow the database user to manage indexes. New login and email-link OTPs are required after deployment. Sign-in uses email only. Profile phone numbers are contact details, and unverified numbers do not reserve an account identifier.
 
 ### 1. Backend
 ```powershell
 cd backend
-npm install
+npm ci
 copy .env.example .env
 npm start
 ```
@@ -30,7 +45,7 @@ With `NODE_ENV=development` and `OTP_ECHO_DEV=true`, `POST /auth/send-otp` logs 
 ### 2. Frontend
 ```powershell
 cd frontend
-npm install
+npm ci
 copy .env.example .env
 npm run dev
 ```
@@ -53,7 +68,7 @@ backend/
 │   ├── index.js                        # Exports all 8 Mongoose models
 │   ├── schemas/
 │   │   └── locationSchema.js           # Shared GeoJSON [lng, lat] validator & locationSchema
-│   ├── User.js                         # Phone-first accounts (optional email/affiliation)
+│   ├── User.js                         # Email-authenticated riders and contact details
 │   ├── OtpChallenge.js                 # TTL-indexed OTP challenges + attempt tracking
 │   ├── RefreshToken.js                 # Hashed refresh tokens + TTL + revocation
 │   ├── TravelRequest.js                # Passenger trip requests + 2dsphere + active request index
@@ -71,9 +86,9 @@ backend/
 │   ├── AppError.js                     # Structured HTTP error class
 │   ├── geo.js                          # Haversine distance, departure windows & match scoring
 │   ├── phone.js                        # Phone normalization & validation
-│   └── transaction.js                  # Replica-set transaction wrapper with standalone fallback
+│   └── transaction.js                  # MongoDB transaction wrapper for ride state changes
 ├── services/
-│   ├── otpProvider.js                  # Provider-agnostic SMS sender (dev mock mode)
+│   ├── otpProvider.js                  # Email OTP via webhook, SMTP, or local development mode
 │   ├── otpService.js                   # 6-digit OTP generation, HMAC hashing, cooldown & attempts
 │   ├── tokenService.js                 # Guest JWT, access JWT, refresh rotation & reuse revocation
 │   ├── travelRequestService.js         # Request CRUD, auto-expiry & group-safe cancellation
@@ -113,7 +128,7 @@ backend/
 ### Authentication & Guest Access (`/auth`)
 - `POST /auth/guest` — Issues a short-lived signed Guest JWT (`role: "GUEST"`) for public browsing without creating a user record.
 - `POST /auth/send-otp` — Rate-limited; enforces 60s resend cooldown and stores HMAC-hashed 6-digit OTPs in `OtpChallenge` (TTL expiry).
-- `POST /auth/verify-otp` — Timing-safe verification with max-attempt protection; creates/updates `User` (`phoneVerified: true`) and returns access + refresh tokens.
+- `POST /auth/verify-otp` — Timing-safe verification with max-attempt protection; creates/updates `User` (`emailVerified: true`) and returns access + refresh tokens.
 - `POST /auth/refresh` — Single-use refresh token rotation with reuse detection.
 - `POST /auth/logout` — Revokes the submitted refresh token.
 - `GET /auth/me` · `PATCH /auth/profile` — Verified-user profile read and onboarding completion (`name`, `userType`, `affiliation`, `email`, `profileImage`).
@@ -139,7 +154,7 @@ backend/
 - `POST /groups` · `GET /groups/my` · `GET /groups/:id` — Create a group from an active request or view current group details.
 - `POST /groups/:id/leave` — Leave a group (`reopenRequest` option supported).
 - `PATCH /groups/:id/close-matching` — Locks a `FORMING` group to `READY` and cancels pending join requests.
-- `POST /groups/:id/split` — Manually splits selected active members into a new `TravelGroup`.
+- `POST /groups/:id/split` — Lets the organizer split selected active members into a new `TravelGroup`.
 
 ### Socket.IO & Group Chat (`/groups/:id/messages`)
 - **Handshake Auth:** Requires a verified user's `accessToken` (guests are rejected) and auto-joins `user:<id>` and active `group:<id>` rooms.
@@ -152,9 +167,11 @@ backend/
 - `POST /journeys/start` — Starts an `IN_PROGRESS` journey; verifies GPS distance against `pickupRadiusMeters` when `startMethod: "GPS"` or accepts `startMethod: "MANUAL"` with `pickupConfirmed: true`. Marks the group `ACTIVE`.
 - `PATCH /journeys/:id/location` (and Socket `journey:location`) — Upserts the member's latest `[lng, lat]` in `memberLocations[]` and broadcasts `journey:location_updated`.
 - `GET /journeys/group/:groupId` · `GET /journeys/:id` — Fetch journey status and latest member locations.
-- `POST /journeys/:id/complete` · `POST /journeys/:id/cancel` — Closes the `Journey`, `TravelGroup`, and members' `TravelRequest`s (`COMPLETED` / `CANCELLED`).
+- `POST /journeys/:id/complete` · `POST /journeys/:id/cancel` — Organizer closes the `Journey`, `TravelGroup`, and members' `TravelRequest`s (`COMPLETED` / `CANCELLED`).
 
 ---
+
+An SOS posts to the group chat and attempts an in-app alert. It does not verify that others received it and does not contact emergency services. The SOS screen includes a separate call button.
 
 ## Frontend Structure (Phase 1 — Rove-Inspired Green Theme)
 
@@ -179,7 +196,7 @@ frontend/
     │   └── ui/Primitives.jsx                           # Button, Card, Badge, Modal, EmptyState
     ├── features/
     │   ├── auth/
-    │   │   ├── AuthModal.jsx                           # Phone OTP + devOtp helper + onboarding profile step
+    │   │   ├── AuthModal.jsx                           # Email OTP + devOtp helper + onboarding profile step
     │   │   └── ProfileView.jsx                         # Guest prompt or verified profile editor & logout
     │   ├── home/HomeView.jsx                           # Request form / active search card + available groups feed
     │   ├── matching/MatchingResultsView.jsx            # Compatible groups, solo travelers, split & pending requests
@@ -189,6 +206,6 @@ frontend/
 ```
 
 ### Frontend Status
-- **Phase 1 (Complete):** Guest auto-session, Phone OTP & onboarding modal, Home route form & public group feed, Matching Results, Profile, and basic My Group coordination.
-- **Phase 2 (Planned):** Socket.IO live notifications, real-time Group Chat panel, Group Split UI, and Journey Management UI (GPS/Manual start + live location sharing).
+- **Phase 1 (Complete):** Guest auto-session, Email OTP & onboarding modal, Home route form & public group feed, Matching Results, Profile, and basic My Group coordination.
+- **Journey tools:** Socket.IO notifications, group chat, pickup check-in, GPS/manual departure, and opt-in live location sharing. A shared public link shows trip details plus the creator’s fresh position while they share it.
 

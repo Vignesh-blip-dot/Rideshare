@@ -203,7 +203,7 @@ async function findMatchesForRequest(requestOrId, options = {}) {
       .populate('requesterId', 'name userType affiliation')
       .populate('travelRequestId', 'pickupLocation destination expectedDeparture passengerCount pickupNote')
       .populate('targetRequestId', 'createdBy pickupLocation destination expectedDeparture passengerCount pickupNote')
-      .populate('travelGroupId', 'pickupLocation destination expectedDeparture maxMembers members'),
+      .populate('travelGroupId', 'pickupLocation destination expectedDeparture maxMembers'),
   ]);
 
   const compatibleGroups = [];

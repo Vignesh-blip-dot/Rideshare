@@ -156,6 +156,12 @@ const travelGroupSchema = new Schema(
   {
     collection: 'travelGroups',
     timestamps: true,
+    toJSON: {
+      transform(_doc, result) {
+        for (const member of result.members || []) delete member.lastKnownLocation;
+        return result;
+      },
+    },
   }
 );
 

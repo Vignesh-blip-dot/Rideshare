@@ -4,10 +4,10 @@ const TravelGroup = require('../models/TravelGroup');
 const ConnectionRequest = require('../models/ConnectionRequest');
 const User = require('../models/User');
 const AppError = require('../utils/AppError');
-const { runWithOptionalTransaction } = require('../utils/transaction');
+const { runInTransaction } = require('../utils/transaction');
 const { triggerMatchingSweepAsync } = require('./matchingService');
 const { postSystemMessage } = require('./messageService');
-const { emitToGroup, emitToUser } = require('../socket/emitter');
+const { emitToGroup, emitToUser, removeGroupMember } = require('../socket/emitter');
 
 function computeExpiresAt(expectedDeparture, maxWaitingTime) {
   return new Date(expectedDeparture.getTime() + maxWaitingTime * 60 * 1000);
@@ -15,7 +15,7 @@ function computeExpiresAt(expectedDeparture, maxWaitingTime) {
 
 async function cancelPendingConnectionsForRequest(travelRequestId, session = null) {
   await ConnectionRequest.updateMany(
-    { travelRequestId, status: 'PENDING' },
+    { status: 'PENDING', $or: [{ travelRequestId }, { targetRequestId: travelRequestId }] },
     { $set: { status: 'CANCELLED' } },
     session ? { session } : {}
   );
@@ -116,7 +116,7 @@ async function findOwnedRequest(userId, requestId, session = null) {
     request.status = 'EXPIRED';
     await request.save(session ? { session } : {});
     await ConnectionRequest.updateMany(
-      { travelRequestId: request._id, status: 'PENDING' },
+      { status: 'PENDING', $or: [{ travelRequestId: request._id }, { targetRequestId: request._id }] },
       { $set: { status: 'EXPIRED' } },
       session ? { session } : {}
     );
@@ -196,33 +196,30 @@ async function getRequestById(userId, requestId) {
 }
 
 async function updateRequest(userId, requestId, updates) {
-  const request = await findOwnedRequest(userId, requestId);
-
-  if (request.status === 'EXPIRED') {
-    throw new AppError(400, 'Cannot edit an expired travel request', 'REQUEST_EXPIRED');
-  }
-
-  if (request.status !== 'SEARCHING') {
-    throw new AppError(
-      409,
-      'Only SEARCHING requests can be updated. Cancel or leave your group first.',
-      'REQUEST_NOT_EDITABLE'
-    );
-  }
-
-  Object.assign(request, updates);
-  request.expiresAt = computeExpiresAt(request.expectedDeparture, request.maxWaitingTime);
-  await request.save();
+  const request = await runInTransaction(async (session) => {
+    const current = await findOwnedRequest(userId, requestId, session);
+    if (current.status !== 'SEARCHING') {
+      throw new AppError(
+        409,
+        'Only SEARCHING requests can be updated. Cancel or leave your group first.',
+        'REQUEST_NOT_EDITABLE'
+      );
+    }
+    Object.assign(current, updates);
+    current.expiresAt = computeExpiresAt(current.expectedDeparture, current.maxWaitingTime);
+    await current.save({ session });
+    return current;
+  });
 
   triggerMatchingSweepAsync();
   return request;
 }
 
 async function cancelRequest(userId, requestId) {
-  const result = await runWithOptionalTransaction(async (session) => {
+  const result = await runInTransaction(async (session) => {
     const request = await findOwnedRequest(userId, requestId, session);
 
-    if (request.status === 'CANCELLED' || request.status === 'EXPIRED') {
+    if (!['SEARCHING', 'MATCHED'].includes(request.status)) {
       throw new AppError(
         409,
         `Travel request is already ${request.status.toLowerCase()}`,
@@ -256,6 +253,7 @@ async function cancelRequest(userId, requestId) {
         for (const member of group.members) {
           if (member.status === 'ACTIVE' && String(member.userId) === String(userId)) {
             member.status = 'LEFT';
+            member.lastKnownLocation = null;
           }
         }
 
@@ -264,6 +262,11 @@ async function cancelRequest(userId, requestId) {
           group.status = 'CANCELLED';
           group.willingToConnect = false;
           groupCancelled = true;
+          await ConnectionRequest.updateMany(
+            { status: 'PENDING', $or: [{ travelGroupId: group._id }, { sourceGroupId: group._id }] },
+            { $set: { status: 'CANCELLED' } },
+            { session }
+          );
         } else if (remainingActive.length > 0 && String(group.createdBy) === String(userId)) {
           group.createdBy = remainingActive[0].userId;
         }
@@ -300,6 +303,7 @@ async function cancelRequest(userId, requestId) {
   });
 
   if (result.affectedGroupId) {
+    removeGroupMember(userId, result.affectedGroupId);
     if (result.systemMessage) {
       emitToGroup(result.affectedGroupId, 'chat:message', result.systemMessage);
     }

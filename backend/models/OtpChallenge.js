@@ -15,6 +15,8 @@ const otpChallengeSchema = new Schema(
       required: [true, 'OTP target is required'],
       trim: true,
     },
+    purpose: { type: String, enum: ['login', 'link-email'], required: true, default: 'login' },
+    subject: { type: String, default: null },
     phone: {
       type: String,
       trim: true,

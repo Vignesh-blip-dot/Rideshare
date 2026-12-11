@@ -91,8 +91,8 @@ userSchema.index(
   { phone: 1 },
   {
     unique: true,
-    partialFilterExpression: { phone: { $type: 'string' } },
-    name: 'unique_optional_phone',
+    partialFilterExpression: { phone: { $type: 'string' }, phoneVerified: true },
+    name: 'unique_verified_phone',
   }
 );
 userSchema.index(

@@ -4,6 +4,7 @@ const authConfig = require('../config/auth');
 const RefreshToken = require('../models/RefreshToken');
 const User = require('../models/User');
 const AppError = require('../utils/AppError');
+const { runInTransaction } = require('../utils/transaction');
 
 function hashToken(rawToken) {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -58,25 +59,21 @@ function verifyAccessToken(token) {
   return payload;
 }
 
-async function createRefreshToken(userId) {
+async function createRefreshToken(userId, session) {
   const rawToken = crypto.randomBytes(48).toString('hex');
   const tokenHash = hashToken(rawToken);
   const expiresAt = new Date(
     Date.now() + authConfig.refreshTokenTtlDays * 24 * 60 * 60 * 1000
   );
 
-  await RefreshToken.create({
-    userId,
-    tokenHash,
-    expiresAt,
-  });
+  await new RefreshToken({ userId, tokenHash, expiresAt }).save({ session });
 
   return { refreshToken: rawToken, expiresAt };
 }
 
-async function issueAuthTokens(user) {
+async function issueAuthTokens(user, session) {
   const accessToken = signAccessToken(user);
-  const { refreshToken, expiresAt: refreshExpiresAt } = await createRefreshToken(user._id);
+  const { refreshToken, expiresAt: refreshExpiresAt } = await createRefreshToken(user._id, session);
   return {
     accessToken,
     accessTokenExpiresIn: authConfig.accessTokenTtl,
@@ -85,10 +82,11 @@ async function issueAuthTokens(user) {
   };
 }
 
-async function revokeAllUserTokens(userId) {
+async function revokeAllUserTokens(userId, session) {
   await RefreshToken.updateMany(
     { userId, revokedAt: null },
-    { $set: { revokedAt: new Date() } }
+    { $set: { revokedAt: new Date() } },
+    { session }
   );
 }
 
@@ -98,44 +96,32 @@ async function rotateRefreshToken(rawToken) {
   }
 
   const tokenHash = hashToken(rawToken.trim());
-  const now = new Date();
-  const existing = await RefreshToken.findOne({ tokenHash });
+  const outcome = await runInTransaction(async (session) => {
+    const existing = await RefreshToken.findOne({ tokenHash }).session(session);
+    const now = new Date();
+    if (!existing) {
+      throw new AppError(401, 'Invalid refresh token', 'INVALID_REFRESH_TOKEN');
+    }
+    if (existing.expiresAt <= now) {
+      throw new AppError(401, 'Refresh token has expired', 'REFRESH_TOKEN_EXPIRED');
+    }
+    if (existing.revokedAt) {
+      await revokeAllUserTokens(existing.userId, session);
+      return { reused: true };
+    }
+    const user = await User.findById(existing.userId).session(session);
+    if (!user || !user.isActive || (!user.emailVerified && !user.phoneVerified)) {
+      throw new AppError(403, 'Account is inactive or unverified', 'ACCOUNT_UNAVAILABLE');
+    }
+    existing.revokedAt = now;
+    await existing.save({ session });
+    return { user, ...await issueAuthTokens(user, session) };
+  });
 
-  if (!existing) {
-    throw new AppError(401, 'Invalid refresh token', 'INVALID_REFRESH_TOKEN');
+  if (outcome.reused) {
+    throw new AppError(401, 'Refresh token has already been used. Please sign in again.', 'REFRESH_TOKEN_REUSED');
   }
-
-  if (existing.revokedAt) {
-    await revokeAllUserTokens(existing.userId);
-    throw new AppError(
-      401,
-      'Refresh token has already been used. Please sign in again.',
-      'REFRESH_TOKEN_REUSED'
-    );
-  }
-
-  if (existing.expiresAt <= now) {
-    throw new AppError(401, 'Refresh token has expired', 'REFRESH_TOKEN_EXPIRED');
-  }
-
-  const claimed = await RefreshToken.findOneAndUpdate(
-    { _id: existing._id, revokedAt: null },
-    { $set: { revokedAt: now } },
-    { new: true }
-  );
-
-  if (!claimed) {
-    await revokeAllUserTokens(existing.userId);
-    throw new AppError(401, 'Refresh token is no longer valid', 'REFRESH_TOKEN_REUSED');
-  }
-
-  const user = await User.findById(existing.userId);
-  if (!user || !user.isActive || !user.phoneVerified) {
-    throw new AppError(403, 'Account is inactive or unverified', 'ACCOUNT_UNAVAILABLE');
-  }
-
-  const tokens = await issueAuthTokens(user);
-  return { user, ...tokens };
+  return outcome;
 }
 
 async function revokeRefreshToken(rawToken) {

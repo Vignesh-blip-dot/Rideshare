@@ -52,7 +52,7 @@ messageSchema.statics.TYPES = Object.freeze({
 });
 
 // Load group chat history efficiently in chronological order
-messageSchema.index({ groupId: 1, createdAt: 1 });
+messageSchema.index({ groupId: 1, createdAt: -1, _id: -1 });
 
 module.exports = mongoose.model('Message', messageSchema);
 

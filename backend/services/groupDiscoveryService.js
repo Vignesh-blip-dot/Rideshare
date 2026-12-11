@@ -6,6 +6,9 @@ function parseOptionalCoordPair(lngRaw, latRaw, label) {
   if (lngRaw === undefined && latRaw === undefined) {
     return null;
   }
+  if (typeof lngRaw !== 'string' || typeof latRaw !== 'string' || !lngRaw.trim() || !latRaw.trim()) {
+    throw new AppError(400, 'Supply both coordinate values', 'INVALID_COORDINATES');
+  }
   const lng = Number(lngRaw);
   const lat = Number(latRaw);
   if (
@@ -46,16 +49,20 @@ function toPublicGroupSummary(group, distances = {}) {
 async function listAvailableGroups(query = {}) {
   const now = new Date();
   const minSeats = query.minSeats !== undefined ? Math.max(1, Number(query.minSeats) || 1) : 1;
-  const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 50);
+  const limit = Math.min(Math.max(Math.trunc(Number(query.limit)) || 20, 1), 50);
 
   const pickupPoint = parseOptionalCoordPair(query.pickupLng, query.pickupLat, 'pickup');
   const destPoint = parseOptionalCoordPair(query.destLng, query.destLat, 'destination');
-  const pickupRadiusMeters = Number(query.pickupRadiusMeters) || 2000;
-  const destRadiusMeters = Number(query.destRadiusMeters) || 3000;
+  const pickupRadiusMeters = Number(query.pickupRadiusMeters ?? 2000);
+  const destRadiusMeters = Number(query.destRadiusMeters ?? 3000);
+  if (![pickupRadiusMeters, destRadiusMeters].every((radius) => radius > 0 && radius <= 100_000)) {
+    throw new AppError(400, 'Search radius must be between 0 and 100000 meters', 'INVALID_RADIUS');
+  }
 
   const filter = {
     status: 'FORMING',
     isPubliclyDiscoverable: true,
+    willingToConnect: true,
     matchingWindowEndsAt: { $gt: now },
   };
 
@@ -85,10 +92,25 @@ async function listAvailableGroups(query = {}) {
     };
   }
 
-  const groups = await TravelGroup.find(filter)
-    .sort({ expectedDeparture: 1 })
-    .limit(limit * 2);
+  filter.$expr = {
+    $lte: [
+      { $add: [minSeats, { $sum: {
+        $map: {
+          input: '$members',
+          as: 'member',
+          in: { $cond: [{ $eq: ['$member.status', 'ACTIVE'] }, { $ifNull: ['$member.passengerCount', 1] }, 0] },
+        },
+      } }] },
+      '$maxMembers',
+    ],
+  };
+  if (destPoint) {
+    filter['destination.coordinates'] = {
+      $geoWithin: { $centerSphere: [destPoint, metersToRadians(destRadiusMeters)] },
+    };
+  }
 
+  const groups = await TravelGroup.find(filter).sort({ expectedDeparture: 1, _id: 1 }).limit(limit);
   const results = [];
   for (const group of groups) {
     if (!group.hasCapacityFor(minSeats)) {

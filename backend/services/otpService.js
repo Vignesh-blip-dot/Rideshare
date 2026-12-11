@@ -13,10 +13,10 @@ function resolveChannelAndTarget(input) {
   return { channel, target };
 }
 
-function hashOtp(channel, target, otp) {
+function hashOtp(channel, target, purpose, subject, otp) {
   return crypto
     .createHmac('sha256', authConfig.otpSecret)
-    .update(`${channel}:${target}:${otp}`)
+    .update(JSON.stringify([channel, target, purpose, subject, otp]))
     .digest('hex');
 }
 
@@ -27,30 +27,20 @@ function generateOtpCode() {
 async function requestOtp(input) {
   const { channel, target } = resolveChannelAndTarget(input);
   const now = new Date();
-  const existing = await OtpChallenge.findOne({ channel, target });
-
-  if (existing && existing.expiresAt > now) {
-    const elapsedMs = now.getTime() - existing.lastSentAt.getTime();
-    const cooldownMs = authConfig.otpResendCooldownSeconds * 1000;
-    if (elapsedMs < cooldownMs) {
-      const retryAfterSeconds = Math.ceil((cooldownMs - elapsedMs) / 1000);
-      throw new AppError(
-        429,
-        `Please wait ${retryAfterSeconds}s before requesting another OTP`,
-        'OTP_COOLDOWN',
-        { retryAfterSeconds }
-      );
-    }
-  }
+  const { purpose = 'login', subject = null } = input || {};
+  const cooldownSeconds = authConfig.otpResendCooldownSeconds;
+  const cutoff = new Date(now.getTime() - cooldownSeconds * 1000);
 
   const otp = generateOtpCode();
-  const otpHash = hashOtp(channel, target, otp);
+  const otpHash = hashOtp(channel, target, purpose, subject, otp);
   const expiresAt = new Date(now.getTime() + authConfig.otpTtlMinutes * 60 * 1000);
 
   const updateSet = {
     channel,
     target,
     otpHash,
+    purpose,
+    subject,
     attempts: 0,
     lastSentAt: now,
     expiresAt,
@@ -59,14 +49,23 @@ async function requestOtp(input) {
     updateSet.phone = target;
   }
 
-  await OtpChallenge.findOneAndUpdate(
-    { channel, target },
-    {
-      $set: updateSet,
-      ...(channel === 'email' ? { $unset: { phone: 1 } } : {}),
-    },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
-  );
+  try {
+    await OtpChallenge.findOneAndUpdate(
+      { channel, target, lastSentAt: { $lte: cutoff } },
+      {
+        $set: updateSet,
+        ...(channel === 'email' ? { $unset: { phone: 1 } } : {}),
+      },
+      { upsert: true, setDefaultsOnInsert: true, runValidators: true }
+    );
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    const current = await OtpChallenge.findOne({ channel, target });
+    const retryAfterSeconds = current
+      ? Math.max(1, Math.ceil(cooldownSeconds - (Date.now() - current.lastSentAt.getTime()) / 1000))
+      : cooldownSeconds;
+    throw new AppError(429, 'Please wait before requesting another OTP', 'OTP_COOLDOWN', { retryAfterSeconds });
+  }
 
   let delivery;
   try {
@@ -83,7 +82,7 @@ async function requestOtp(input) {
             ttlMinutes: authConfig.otpTtlMinutes,
           });
   } catch (err) {
-    await OtpChallenge.deleteOne({ channel, target }).catch(() => {});
+    await OtpChallenge.deleteOne({ channel, target, otpHash }).catch(() => {});
     throw err;
   }
 
@@ -114,7 +113,8 @@ async function verifyOtp(inputOrTarget, maybeOtp) {
     throw new AppError(400, 'OTP must be a 6-digit code', 'INVALID_OTP_FORMAT');
   }
 
-  const challenge = await OtpChallenge.findOne({ channel, target });
+  const { purpose = 'login', subject = null } = inputOrTarget || {};
+  const challenge = await OtpChallenge.findOne({ channel, target, purpose, subject });
   if (!challenge) {
     throw new AppError(
       400,
@@ -125,12 +125,10 @@ async function verifyOtp(inputOrTarget, maybeOtp) {
 
   const now = new Date();
   if (challenge.expiresAt <= now) {
-    await OtpChallenge.deleteOne({ _id: challenge._id });
     throw new AppError(400, 'OTP has expired. Please request a new one.', 'OTP_EXPIRED');
   }
 
   if (challenge.attempts >= authConfig.otpMaxAttempts) {
-    await OtpChallenge.deleteOne({ _id: challenge._id });
     throw new AppError(
       429,
       'Too many failed OTP attempts. Please request a new OTP.',
@@ -139,23 +137,33 @@ async function verifyOtp(inputOrTarget, maybeOtp) {
   }
 
   const expectedBuf = Buffer.from(challenge.otpHash, 'hex');
-  const providedBuf = Buffer.from(hashOtp(channel, target, otp.trim()), 'hex');
+  const providedBuf = Buffer.from(hashOtp(channel, target, purpose, subject, otp.trim()), 'hex');
   const isMatch =
     expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
 
+  const currentChallenge = {
+    _id: challenge._id,
+    otpHash: challenge.otpHash,
+    expiresAt: { $gt: new Date() },
+    attempts: { $lt: authConfig.otpMaxAttempts },
+  };
+
   if (!isMatch) {
-    const updated = await OtpChallenge.findByIdAndUpdate(
-      challenge._id,
+    const updated = await OtpChallenge.findOneAndUpdate(
+      currentChallenge,
       { $inc: { attempts: 1 } },
-      { new: true }
+      { returnDocument: 'after' }
     );
-    const remaining = Math.max(0, authConfig.otpMaxAttempts - (updated?.attempts ?? 0));
+    const remaining = Math.max(0, authConfig.otpMaxAttempts - (updated?.attempts ?? authConfig.otpMaxAttempts));
     throw new AppError(401, 'Invalid OTP code', 'OTP_MISMATCH', {
       remainingAttempts: remaining,
     });
   }
 
-  await OtpChallenge.deleteOne({ _id: challenge._id });
+  const result = await OtpChallenge.deleteOne(currentChallenge);
+  if (result.deletedCount !== 1) {
+    throw new AppError(400, 'OTP is no longer valid. Request a fresh code.', 'OTP_NOT_FOUND');
+  }
   return true;
 }
 

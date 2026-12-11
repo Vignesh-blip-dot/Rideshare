@@ -1,7 +1,7 @@
 const User = require('../models/User');
 const otpService = require('../services/otpService');
 const tokenService = require('../services/tokenService');
-const { maskEmail, normalizeEmail } = require('../utils/email');
+const { normalizeEmail } = require('../utils/email');
 const { normalizePhone } = require('../utils/phone');
 const AppError = require('../utils/AppError');
 
@@ -21,20 +21,11 @@ function sanitizeUser(user) {
   };
 }
 
-function resolveOtpChannelAndTarget(body = {}) {
-  const requestedChannel = typeof body.channel === 'string' ? body.channel.trim().toLowerCase() : '';
-  const hasEmail = typeof body.email === 'string' && body.email.trim().length > 0;
-  const hasPhone = typeof body.phone === 'string' && body.phone.trim().length > 0;
-
-  if (requestedChannel === 'email' || (!requestedChannel && hasEmail && !hasPhone)) {
-    return { channel: 'email', target: normalizeEmail(body.email) };
+function resolveSignInEmail(body = {}) {
+  if (body?.channel !== undefined && body.channel !== 'email') {
+    throw new AppError(400, 'Sign in using the verification code sent to your email', 'EMAIL_SIGN_IN_REQUIRED');
   }
-
-  if (requestedChannel === 'phone' || hasPhone) {
-    return { channel: 'phone', target: normalizePhone(body.phone) };
-  }
-
-  throw new AppError(400, 'Email address or phone number is required', 'MISSING_OTP_TARGET');
+  return normalizeEmail(body?.email);
 }
 
 function issueGuestSession(req, res) {
@@ -49,67 +40,13 @@ function issueGuestSession(req, res) {
 }
 
 async function sendOtp(req, res) {
-  const { channel, target } = resolveOtpChannelAndTarget(req.body);
-
-  if (channel === 'phone') {
-    const existingUser = await User.findOne({ phone: target });
-    if (!existingUser) {
-      return res.status(200).json({
-        success: true,
-        data: {
-          channel: 'phone',
-          phone: target,
-          registered: false,
-          requiresEmailInput: true,
-        },
-      });
-    }
-
-    if (!existingUser.isActive) {
-      throw new AppError(403, 'User account is disabled', 'ACCOUNT_DISABLED');
-    }
-
-    if (!existingUser.email || !existingUser.emailVerified) {
-      return res.status(200).json({
-        success: true,
-        data: {
-          channel: 'phone',
-          phone: target,
-          registered: true,
-          requiresEmailInput: true,
-        },
-      });
-    }
-
-    const result = await otpService.requestOtp({
-      channel: 'email',
-      target: existingUser.email,
-    });
-    const maskedEmail = maskEmail(existingUser.email);
-
-    return res.status(200).json({
-      success: true,
-      data: {
-        channel: 'phone',
-        phone: target,
-        registered: true,
-        requiresEmailInput: false,
-        deliveryChannel: 'email',
-        maskedEmail,
-        target: maskedEmail,
-        expiresAt: result.expiresAt,
-        provider: result.provider,
-        ...(result.devOtp ? { devOtp: result.devOtp } : {}),
-      },
-    });
-  }
-
-  const result = await otpService.requestOtp({ channel, target });
+  const target = resolveSignInEmail(req.body);
+  const result = await otpService.requestOtp({ channel: 'email', target });
 
   res.status(200).json({
     success: true,
     data: {
-      channel,
+      channel: 'email',
       target,
       email: target,
       expiresAt: result.expiresAt,
@@ -120,42 +57,8 @@ async function sendOtp(req, res) {
 }
 
 async function verifyOtp(req, res) {
-  const { channel, target } = resolveOtpChannelAndTarget(req.body);
+  const target = resolveSignInEmail(req.body);
   const otp = req.body?.otp;
-
-  if (channel === 'phone') {
-    const user = await User.findOne({ phone: target });
-    if (!user) {
-      throw new AppError(
-        400,
-        'No account found for this mobile number. Please verify your email first.',
-        'PHONE_EMAIL_REQUIRED'
-      );
-    }
-    if (!user.isActive) {
-      throw new AppError(403, 'User account is disabled', 'ACCOUNT_DISABLED');
-    }
-    if (!user.email || !user.emailVerified) {
-      throw new AppError(
-        400,
-        'Please verify your email address before signing in.',
-        'EMAIL_VERIFICATION_REQUIRED'
-      );
-    }
-
-    await otpService.verifyOtp({ channel: 'email', target: user.email, otp });
-    const tokens = await tokenService.issueAuthTokens(user);
-
-    return res.status(200).json({
-      success: true,
-      data: {
-        isNewUser: false,
-        user: sanitizeUser(user),
-        ...tokens,
-      },
-    });
-  }
-
   await otpService.verifyOtp({ channel: 'email', target, otp });
 
   let user = await User.findOne({ email: target });
@@ -201,7 +104,9 @@ async function sendLinkEmailOtp(req, res) {
     );
   }
 
-  const result = await otpService.requestOtp({ channel: 'email', target: email });
+  const result = await otpService.requestOtp({
+    channel: 'email', target: email, purpose: 'link-email', subject: String(req.user._id),
+  });
 
   res.status(200).json({
     success: true,
@@ -220,7 +125,9 @@ async function verifyLinkEmailOtp(req, res) {
   const email = normalizeEmail(req.body?.email);
   const otp = req.body?.otp;
 
-  await otpService.verifyOtp({ channel: 'email', target: email, otp });
+  await otpService.verifyOtp({
+    channel: 'email', target: email, otp, purpose: 'link-email', subject: String(req.user._id),
+  });
 
   const existingOwner = await User.findOne({ email, _id: { $ne: req.user._id } });
   if (existingOwner) {
@@ -308,14 +215,6 @@ async function updateProfile(req, res) {
       throw new AppError(400, 'Mobile number is required', 'PHONE_REQUIRED');
     }
     const normalizedPhone = normalizePhone(phone);
-    const phoneOwner = await User.findOne({ phone: normalizedPhone, _id: { $ne: user._id } });
-    if (phoneOwner) {
-      throw new AppError(
-        409,
-        'This mobile number is already registered with another account',
-        'PHONE_IN_USE'
-      );
-    }
     if (normalizedPhone !== user.phone) {
       user.phone = normalizedPhone;
       user.phoneVerified = false;

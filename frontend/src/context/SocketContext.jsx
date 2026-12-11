@@ -30,21 +30,37 @@ export function SocketProvider({ children }) {
       setConnected(true);
     });
 
-    client.on('disconnect', () => {
+    let disposed = false;
+    const reconnectWithToken = async () => {
+      try {
+        const freshToken = await ensureValidAccessToken();
+        if (!disposed && freshToken && tokenStore.getAccessToken() === freshToken) {
+          client.auth = { token: freshToken };
+          client.connect();
+        }
+      } catch {
+        // REST remains available while the connection is offline.
+      }
+    };
+
+    client.on('disconnect', (reason) => {
       setConnected(false);
+      if (reason === 'io server disconnect') reconnectWithToken();
     });
 
     client.on('connect_error', async () => {
       setConnected(false);
       const freshToken = await ensureValidAccessToken();
-      if (freshToken) {
+      if (!disposed && freshToken && freshToken !== client.auth.token) {
         client.auth = { token: freshToken };
+        client.connect();
       }
     });
 
     setSocket(client);
 
     return () => {
+      disposed = true;
       client.removeAllListeners();
       client.disconnect();
       setSocket(null);

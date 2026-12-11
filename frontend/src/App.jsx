@@ -96,8 +96,13 @@ function RideshareApp() {
   // Join the user's active group room whenever activeGroup updates
   useEffect(() => {
     if (socket && connected && activeGroup?._id) {
-      socket.emit('group:join', { groupId: activeGroup._id });
+      const groupId = activeGroup._id;
+      socket.emit('group:join', { groupId });
+      return () => {
+        if (socket.connected) socket.emit('group:leave', { groupId });
+      };
     }
+    return undefined;
   }, [socket, connected, activeGroup?._id]);
 
   // Real-time incoming request & acceptance notifications
@@ -229,7 +234,7 @@ function RideshareApp() {
 
     const handleJourneyStarted = (payload = {}) => {
       syncUserTravelState();
-      const eventKey = `jstart:${payload.journey?._id || payload.groupId || ''}`;
+      const eventKey = `jstart:${payload.journeyId || payload.groupId || ''}`;
       if (!markSeen(eventKey)) return;
       showToast({
         type: 'success',
@@ -242,7 +247,7 @@ function RideshareApp() {
 
     const handleJourneyCompleted = (payload = {}) => {
       syncUserTravelState();
-      const eventKey = `jdone:${payload.journey?._id || payload.groupId || ''}`;
+      const eventKey = `jdone:${payload.journeyId || payload.groupId || ''}`;
       if (!markSeen(eventKey)) return;
       showToast({
         type: 'success',
@@ -253,7 +258,7 @@ function RideshareApp() {
 
     const handleJourneyCancelled = (payload = {}) => {
       syncUserTravelState();
-      const eventKey = `jcan:${payload.journey?._id || payload.groupId || ''}`;
+      const eventKey = `jcan:${payload.journeyId || payload.groupId || ''}`;
       if (!markSeen(eventKey)) return;
       showToast({
         type: 'info',

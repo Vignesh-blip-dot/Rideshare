@@ -73,7 +73,7 @@ async function sendTextMessage(userId, groupId, rawText) {
   );
 }
 
-async function getGroupMessages(userId, groupId, { before, limit = 50 } = {}) {
+async function getGroupMessages(userId, groupId, { before, beforeId, limit = 50 } = {}) {
   if (!mongoose.isValidObjectId(groupId)) {
     throw new AppError(400, 'Invalid groupId', 'INVALID_GROUP_ID');
   }
@@ -83,8 +83,7 @@ async function getGroupMessages(userId, groupId, { before, limit = 50 } = {}) {
     throw new AppError(404, 'Travel group not found', 'GROUP_NOT_FOUND');
   }
 
-  const wasOrIsMember = group.members.some((m) => String(m.userId) === String(userId));
-  if (!wasOrIsMember) {
+  if (!group.isActiveMember(userId)) {
     throw new AppError(403, 'Only group members can view chat history', 'FORBIDDEN');
   }
 
@@ -94,12 +93,22 @@ async function getGroupMessages(userId, groupId, { before, limit = 50 } = {}) {
     if (Number.isNaN(beforeDate.getTime())) {
       throw new AppError(400, 'Invalid before cursor timestamp', 'INVALID_CURSOR');
     }
-    filter.createdAt = { $lt: beforeDate };
+    if (beforeId) {
+      if (!mongoose.isValidObjectId(beforeId)) {
+        throw new AppError(400, 'Invalid chat cursor ID', 'INVALID_CURSOR');
+      }
+      filter.$or = [
+        { createdAt: { $lt: beforeDate } },
+        { createdAt: beforeDate, _id: { $lt: beforeId } },
+      ];
+    } else {
+      filter.createdAt = { $lt: beforeDate };
+    }
   }
 
-  const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit)) || 50, 1), 100);
   const docs = await Message.find(filter)
-    .sort({ createdAt: -1 })
+    .sort({ createdAt: -1, _id: -1 })
     .limit(safeLimit)
     .populate('senderId', 'name userType affiliation profileImage');
 

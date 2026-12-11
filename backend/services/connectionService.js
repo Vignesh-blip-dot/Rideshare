@@ -4,9 +4,9 @@ const TravelGroup = require('../models/TravelGroup');
 const TravelRequest = require('../models/TravelRequest');
 const User = require('../models/User');
 const AppError = require('../utils/AppError');
-const { runWithOptionalTransaction } = require('../utils/transaction');
+const { runInTransaction } = require('../utils/transaction');
 const { postSystemMessage } = require('./messageService');
-const { emitToUser, emitToGroup } = require('../socket/emitter');
+const { emitToUser, emitToGroup, removeGroupMember } = require('../socket/emitter');
 
 async function getUserDisplayName(userId) {
   if (!userId) return null;
@@ -49,7 +49,7 @@ async function createConnection(userId, payload = {}) {
     if (
       sourceGroup.status !== 'FORMING' ||
       targetGroup.status !== 'FORMING' ||
-      !targetGroup.willingToConnect ||
+      !sourceGroup.willingToConnect || !targetGroup.willingToConnect ||
       sourceGroup.matchingWindowEndsAt <= now ||
       targetGroup.matchingWindowEndsAt <= now
     ) {
@@ -297,17 +297,15 @@ async function listMyConnections(userId, { status = 'PENDING' } = {}) {
     .populate('requesterId', 'name userType affiliation profileImage')
     .populate('travelRequestId', 'passengerCount pickupLocation destination expectedDeparture maxWaitingTime status pickupNote')
     .populate('targetRequestId', 'createdBy passengerCount pickupLocation destination expectedDeparture maxWaitingTime status pickupNote')
-    .populate('travelGroupId', 'pickupLocation destination expectedDeparture maxMembers status members')
-    .populate('sourceGroupId', 'pickupLocation destination expectedDeparture maxMembers status members');
+    .populate('travelGroupId', 'pickupLocation destination expectedDeparture maxMembers status')
+    .populate('sourceGroupId', 'pickupLocation destination expectedDeparture maxMembers status');
 }
 
 async function finalizeRequestToGroup(conn, userId, now, session) {
   const opts = session ? { session } : {};
-  const [reqDoc, group, otherActiveGroup] = await Promise.all([
-    TravelRequest.findById(conn.travelRequestId).session(session),
-    TravelGroup.findById(conn.travelGroupId).session(session),
-    TravelGroup.findActiveGroupForUser(conn.requesterId, session),
-  ]);
+  const reqDoc = await TravelRequest.findById(conn.travelRequestId).session(session);
+  const group = await TravelGroup.findById(conn.travelGroupId).session(session);
+  const otherActiveGroup = await TravelGroup.findActiveGroupForUser(conn.requesterId, session);
 
   if (!reqDoc || reqDoc.status !== 'SEARCHING' || reqDoc.expiresAt <= now) {
     throw new AppError(409, 'Travel request is no longer active for matching', 'REQUEST_UNAVAILABLE');
@@ -315,7 +313,7 @@ async function finalizeRequestToGroup(conn, userId, now, session) {
   if (otherActiveGroup && String(otherActiveGroup._id) !== String(conn.travelGroupId)) {
     throw new AppError(409, 'Requester already belongs to another active group', 'ACTIVE_GROUP_EXISTS');
   }
-  if (!group || group.status !== 'FORMING' || group.matchingWindowEndsAt <= now) {
+  if (!group || group.status !== 'FORMING' || !group.willingToConnect || group.matchingWindowEndsAt <= now) {
     throw new AppError(409, 'Target travel group is no longer forming', 'GROUP_NOT_FORMING');
   }
   if (group.isActiveMember(conn.requesterId)) {
@@ -364,12 +362,9 @@ async function finalizeRequestToGroup(conn, userId, now, session) {
 
 async function finalizeRequestToRequest(conn, userId, now, session) {
   const opts = session ? { session } : {};
-  const [reqA, reqB, activeGroupA, activeGroupB] = await Promise.all([
-    TravelRequest.findById(conn.travelRequestId).session(session),
-    TravelRequest.findById(conn.targetRequestId).session(session),
-    TravelGroup.findActiveGroupForUser(conn.requesterId, session),
-    null,
-  ]);
+  const reqA = await TravelRequest.findById(conn.travelRequestId).session(session);
+  const reqB = await TravelRequest.findById(conn.targetRequestId).session(session);
+  const activeGroupA = await TravelGroup.findActiveGroupForUser(conn.requesterId, session);
 
   if (!reqA || reqA.status !== 'SEARCHING' || reqA.expiresAt <= now) {
     throw new AppError(409, 'Initiating travel request is no longer active', 'REQUEST_UNAVAILABLE');
@@ -378,7 +373,7 @@ async function finalizeRequestToRequest(conn, userId, now, session) {
     throw new AppError(409, 'Target travel request is no longer active', 'REQUEST_UNAVAILABLE');
   }
 
-  const groupB = activeGroupB || (await TravelGroup.findActiveGroupForUser(reqB.createdBy, session));
+  const groupB = await TravelGroup.findActiveGroupForUser(reqB.createdBy, session);
   if (activeGroupA || groupB) {
     throw new AppError(409, 'One of the users already belongs to an active group', 'ACTIVE_GROUP_EXISTS');
   }
@@ -426,7 +421,8 @@ async function finalizeRequestToRequest(conn, userId, now, session) {
   reqA.groupId = newGroup._id;
   reqB.status = 'MATCHED';
   reqB.groupId = newGroup._id;
-  await Promise.all([reqA.save(opts), reqB.save(opts)]);
+  await reqA.save(opts);
+  await reqB.save(opts);
 
   conn.status = 'ACCEPTED';
   conn.travelGroupId = newGroup._id;
@@ -458,16 +454,16 @@ async function finalizeRequestToRequest(conn, userId, now, session) {
 
 async function finalizeGroupToGroupMerge(conn, userId, now, session) {
   const opts = session ? { session } : {};
-  const [sourceGroup, targetGroup] = await Promise.all([
-    TravelGroup.findById(conn.sourceGroupId).session(session),
-    TravelGroup.findById(conn.travelGroupId).session(session),
-  ]);
+  const sourceGroup = await TravelGroup.findById(conn.sourceGroupId).session(session);
+  const targetGroup = await TravelGroup.findById(conn.travelGroupId).session(session);
 
   if (
     !sourceGroup ||
     !targetGroup ||
     sourceGroup.status !== 'FORMING' ||
-    targetGroup.status !== 'FORMING'
+    targetGroup.status !== 'FORMING' ||
+    !sourceGroup.willingToConnect || !targetGroup.willingToConnect ||
+    sourceGroup.matchingWindowEndsAt <= now || targetGroup.matchingWindowEndsAt <= now
   ) {
     throw new AppError(409, 'Both groups must still be FORMING to merge', 'GROUP_NOT_FORMING');
   }
@@ -508,21 +504,21 @@ async function finalizeGroupToGroupMerge(conn, userId, now, session) {
       status: 'ACTIVE',
     });
     member.status = 'LEFT';
+    member.lastKnownLocation = null;
   }
 
   donor.status = 'CANCELLED';
   donor.willingToConnect = false;
 
   const donorRequestIds = donorActiveMembers.map((m) => m.travelRequestId);
-  await Promise.all([
-    survivor.save(opts),
-    donor.save(opts),
-    TravelRequest.updateMany(
-      { _id: { $in: donorRequestIds }, status: 'MATCHED' },
-      { $set: { groupId: survivor._id } },
-      opts
-    ),
-  ]);
+  survivor.maxMembers = combinedCapacity;
+  await survivor.save(opts);
+  await donor.save(opts);
+  await TravelRequest.updateMany(
+    { _id: { $in: donorRequestIds }, status: 'MATCHED' },
+    { $set: { groupId: survivor._id } },
+    opts
+  );
 
   conn.status = 'ACCEPTED';
   conn.reviewedBy = userId;
@@ -545,13 +541,18 @@ async function finalizeGroupToGroupMerge(conn, userId, now, session) {
     session
   );
 
-  return { survivingGroup: survivor, mergedGroupId: String(donor._id), systemMessage };
+  return {
+    survivingGroup: survivor,
+    mergedGroupId: String(donor._id),
+    movedUserIds: donorActiveMembers.map((member) => member.userId),
+    systemMessage,
+  };
 }
 
 async function respondToConnection(userId, connectionId, action) {
   ensureValidObjectId(connectionId, 'connectionId');
 
-  const result = await runWithOptionalTransaction(async (session) => {
+  const result = await runInTransaction(async (session) => {
     const opts = session ? { session } : {};
     const conn = await ConnectionRequest.findById(connectionId).session(session);
     if (!conn) {
@@ -568,8 +569,6 @@ async function respondToConnection(userId, connectionId, action) {
     }
 
     if (conn.expiresAt <= now) {
-      conn.status = 'EXPIRED';
-      await conn.save(opts);
       throw new AppError(400, 'Connection request has expired', 'CONNECTION_EXPIRED');
     }
 
@@ -587,10 +586,8 @@ async function respondToConnection(userId, connectionId, action) {
       targetUserId = targetReq ? String(targetReq.createdBy) : null;
       canActAsReceiver = Boolean(targetReq && String(targetReq.createdBy) === String(userId));
     } else if (conn.connectionType === 'GROUP_TO_GROUP') {
-      const [sourceGroup, targetGroup] = await Promise.all([
-        TravelGroup.findById(conn.sourceGroupId).session(session),
-        TravelGroup.findById(conn.travelGroupId).session(session),
-      ]);
+      const sourceGroup = await TravelGroup.findById(conn.sourceGroupId).session(session);
+      const targetGroup = await TravelGroup.findById(conn.travelGroupId).session(session);
       canActAsInitiator = Boolean(sourceGroup && sourceGroup.isActiveMember(userId));
       canActAsReceiver = Boolean(targetGroup && targetGroup.isActiveMember(userId));
     }
@@ -642,7 +639,7 @@ async function respondToConnection(userId, connectionId, action) {
     };
   });
 
-  const { systemMessage, targetUserId, ...publicResult } = result;
+  const { systemMessage, targetUserId, movedUserIds = [], ...publicResult } = result;
   const conn = publicResult.connection;
   const actorName = await getUserDisplayName(userId);
   const eventPayload = {
@@ -651,6 +648,11 @@ async function respondToConnection(userId, connectionId, action) {
     actorId: String(userId),
     actorName,
   };
+
+  for (const movedUserId of movedUserIds) {
+    removeGroupMember(movedUserId, publicResult.mergedGroupId);
+    emitToUser(movedUserId, 'notification:connection_updated', eventPayload);
+  }
 
   if (conn.requesterId) {
     emitToUser(conn.requesterId, 'notification:connection_updated', eventPayload);
@@ -700,9 +702,13 @@ async function cancelConnection(userId, connectionId) {
     throw new AppError(403, 'Only the initiating side can cancel this connection request', 'FORBIDDEN');
   }
 
-  conn.status = 'CANCELLED';
-  await conn.save();
-  return conn;
+  const cancelled = await ConnectionRequest.findOneAndUpdate(
+    { _id: conn._id, status: 'PENDING' },
+    { $set: { status: 'CANCELLED' } },
+    { returnDocument: 'after' }
+  );
+  if (!cancelled) throw new AppError(409, 'Connection request is already closed', 'CONNECTION_CLOSED');
+  return cancelled;
 }
 
 module.exports = {

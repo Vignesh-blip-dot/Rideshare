@@ -66,7 +66,7 @@ export function MyGroupView({
   onNavigate,
 }) {
   const { user, isVerified, openAuthModal } = useAuth();
-  const { socket, connected } = useSocket();
+  const { socket } = useSocket();
   const { showToast } = useToast();
 
   const [connections, setConnections] = useState([]);
@@ -91,11 +91,7 @@ export function MyGroupView({
   const lastEmitAtRef = useRef(0);
   const sharingLiveRef = useRef(false);
   const activeJourneyIdRef = useRef(null);
-  const socketRef = useRef(socket);
-
-  sharingLiveRef.current = sharingLive;
-  activeJourneyIdRef.current = journey?._id || null;
-  socketRef.current = socket;
+  const pendingLocationRef = useRef(null);
 
   // Development-only GPS simulator state
   const [devPanelOpen, setDevPanelOpen] = useState(false);
@@ -156,30 +152,23 @@ export function MyGroupView({
     return () => window.clearInterval(timer);
   }, [isVerified, loadPendingConnections]);
 
-  const pushLiveLocation = useCallback(
-    async (journeyId, coordinates) => {
-      if (!journeyId || !Array.isArray(coordinates) || coordinates.length !== 2) return;
-      setMyLiveCoords(coordinates);
-
-      if (socket && connected) {
-        socket.emit('journey:location', { journeyId, coordinates }, (ack) => {
-          if (!ack?.ok) {
-            journeyApi.updateLocation(journeyId, { coordinates }).catch(() => {});
-          }
-        });
-      } else {
-        try {
-          await journeyApi.updateLocation(journeyId, { coordinates });
-        } catch {
-          // Ignore transient offline drop
-        }
-      }
-    },
-    [socket, connected]
-  );
+  const pushLiveLocation = useCallback(async (journeyId, coordinates) => {
+    if (!sharingLiveRef.current || !journeyId || pendingLocationRef.current) return;
+    setMyLiveCoords(coordinates);
+    const update = journeyApi.updateLocation(journeyId, { coordinates });
+    pendingLocationRef.current = update;
+    try {
+      await update;
+    } catch {
+      // A fresh GPS update will retry while sharing remains on.
+    } finally {
+      if (pendingLocationRef.current === update) pendingLocationRef.current = null;
+    }
+  }, []);
 
   const stopLiveSharing = useCallback(
     async (targetJourneyId = journey?._id) => {
+      sharingLiveRef.current = false;
       if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchIdRef.current);
         watchIdRef.current = null;
@@ -190,29 +179,34 @@ export function MyGroupView({
       }
       setDevSimPlaying(false);
       setSharingLive(false);
+      setMyLiveCoords(null);
 
       if (targetJourneyId) {
-        if (socket && connected) {
-          socket.emit('journey:stop_location', { journeyId: targetJourneyId });
-        }
-        try {
-          await journeyApi.stopLocation(targetJourneyId);
-        } catch {
-          // Safe if journey already completed/cancelled
-        }
+        await pendingLocationRef.current?.catch(() => {});
+        await journeyApi.stopLocation(targetJourneyId);
       }
     },
-    [journey?._id, socket, connected]
+    [journey?._id]
   );
 
   // Stop sharing cleanly when journey ends or group leaves ACTIVE state
   useEffect(() => {
-    if (journey && !['IN_PROGRESS'].includes(journey.status)) {
-      if (sharingLive) {
-        stopLiveSharing(journey._id);
-      }
+    if (journey?.status !== 'IN_PROGRESS') return undefined;
+    const timer = window.setInterval(() => {
+      setJourney((current) => current?.memberLocations?.length
+        ? { ...current, memberLocations: current.memberLocations.filter((location) =>
+            Date.now() - new Date(location.updatedAt).getTime() < 60_000
+          ) }
+        : current);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [journey?.status]);
+
+  useEffect(() => {
+    if (sharingLive && (!activeGroup?._id || journey?.status !== 'IN_PROGRESS' || journey?._id !== activeJourneyIdRef.current)) {
+      stopLiveSharing(activeJourneyIdRef.current).catch(() => {});
     }
-  }, [journey, sharingLive, stopLiveSharing]);
+  }, [activeGroup?._id, journey?._id, journey?.status, sharingLive, stopLiveSharing]);
 
   // Cleanup browser watchPosition / simulator timers and stop sharing on unmount
   useEffect(() => {
@@ -227,10 +221,9 @@ export function MyGroupView({
       }
       if (sharingLiveRef.current && activeJourneyIdRef.current) {
         const jId = activeJourneyIdRef.current;
-        if (socketRef.current?.connected) {
-          socketRef.current.emit('journey:stop_location', { journeyId: jId });
-        }
-        journeyApi.stopLocation(jId).catch(() => {});
+        sharingLiveRef.current = false;
+        Promise.resolve(pendingLocationRef.current).catch(() => {})
+          .then(() => journeyApi.stopLocation(jId)).catch(() => {});
       }
     };
   }, []);
@@ -298,8 +291,16 @@ export function MyGroupView({
     if (!journey?._id || journey.status !== 'IN_PROGRESS') return;
 
     if (sharingLive) {
-      await stopLiveSharing(journey._id);
-      showToast({ type: 'info', title: 'Live location stopped' });
+      try {
+        await stopLiveSharing(journey._id);
+        showToast({ type: 'info', title: 'Live location stopped' });
+      } catch {
+        showToast({
+          type: 'error',
+          title: 'GPS stopped on this device',
+          message: 'The last position may appear for up to one minute while offline.',
+        });
+      }
       return;
     }
 
@@ -309,11 +310,14 @@ export function MyGroupView({
       return;
     }
 
+    activeJourneyIdRef.current = journey._id;
+    sharingLiveRef.current = true;
     setSharingLive(true);
     lastEmitAtRef.current = 0;
 
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
+        if (!sharingLiveRef.current) return;
         setGpsError('');
         const nextCoords = [pos.coords.longitude, pos.coords.latitude];
         setMyLiveCoords(nextCoords);
@@ -325,11 +329,7 @@ export function MyGroupView({
       },
       (err) => {
         setGpsError(err?.message || 'Unable to read GPS location.');
-        setSharingLive(false);
-        if (watchIdRef.current !== null) {
-          navigator.geolocation.clearWatch(watchIdRef.current);
-          watchIdRef.current = null;
-        }
+        stopLiveSharing(journey._id).catch(() => {});
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
     );
@@ -778,7 +778,8 @@ export function MyGroupView({
       });
       setWarningCheckResult(null);
       setPendingStartCoords(null);
-      if (res?.journey) setJourney(res.journey);
+      if (!res?.started) throw new Error('The journey did not start. Check pickup status and try again.');
+      if (res.journey) setJourney(res.journey);
       showToast({ type: 'success', title: 'Journey started!' });
       await onGroupChanged();
     } catch (error) {
@@ -1111,8 +1112,14 @@ export function MyGroupView({
                           variant={devSimPlaying ? 'danger' : 'secondary'}
                           onClick={() => {
                             if (devSimPlaying) {
-                              setDevSimPlaying(false);
+                              stopLiveSharing(journey._id).catch(() => {});
                             } else {
+                              if (watchIdRef.current !== null) {
+                                navigator.geolocation.clearWatch(watchIdRef.current);
+                                watchIdRef.current = null;
+                              }
+                              activeJourneyIdRef.current = journey._id;
+                              sharingLiveRef.current = true;
                               setDevSimPlaying(true);
                               setSharingLive(true);
                             }
@@ -1121,7 +1128,7 @@ export function MyGroupView({
                           {devSimPlaying ? (
                             <>
                               <Square className="h-3.5 w-3.5" />
-                              Pause route sim
+                              Stop route simulation
                             </>
                           ) : (
                             <>

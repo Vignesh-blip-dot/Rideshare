@@ -118,11 +118,7 @@ async function allowGuestOrUser(req, res, next) {
       req.auth = { role: 'USER', userId: String(user._id) };
       return next();
     } catch (accessError) {
-      if (
-        accessError.code === 'VERIFICATION_REQUIRED' ||
-        accessError.code === 'PHONE_VERIFICATION_REQUIRED' ||
-        accessError.code === 'EMAIL_VERIFICATION_REQUIRED'
-      ) {
+      if (!(accessError instanceof AppError) || accessError.statusCode !== 401) {
         throw accessError;
       }
     }

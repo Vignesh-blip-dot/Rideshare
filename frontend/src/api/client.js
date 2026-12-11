@@ -1,4 +1,4 @@
-const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/$/, '');
+const API_BASE_URL = (import.meta.env?.VITE_API_URL || 'http://localhost:5000').replace(/\/$/, '');
 
 const STORAGE_KEYS = {
   accessToken: 'rideshare_access_token',
@@ -74,6 +74,7 @@ async function rawFetch(path, options = {}) {
 
   const response = await fetch(`${API_BASE_URL}${path}`, {
     method,
+    signal: AbortSignal.timeout(15_000),
     headers: finalHeaders,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -94,18 +95,33 @@ async function rawFetch(path, options = {}) {
 
 async function rotateAccessToken() {
   if (!refreshPromise) {
-    refreshPromise = (async () => {
+    const startedWithToken = tokenStore.getRefreshToken();
+    const rotate = async () => {
       const refreshToken = tokenStore.getRefreshToken();
       if (!refreshToken) {
         throw new ApiError(401, 'Session expired', 'NO_REFRESH_TOKEN');
+      }
+      if (refreshToken !== startedWithToken) {
+        return tokenStore.getAccessToken();
       }
       const data = await rawFetch('/auth/refresh', {
         method: 'POST',
         body: { refreshToken },
       });
+      if (tokenStore.getRefreshToken() !== refreshToken) {
+        void rawFetch('/auth/logout', {
+          method: 'POST',
+          body: { refreshToken: data.refreshToken },
+        }).catch(() => {});
+        return tokenStore.getAccessToken();
+      }
       tokenStore.setUserTokens(data.accessToken, data.refreshToken);
       return data.accessToken;
-    })().finally(() => {
+    };
+    refreshPromise = (globalThis.navigator?.locks
+      ? navigator.locks.request('rideshare-refresh', rotate)
+      : rotate()
+    ).finally(() => {
       refreshPromise = null;
     });
   }
@@ -132,6 +148,10 @@ function invalidateUserSession() {
   }
 }
 
+function shouldInvalidate(error) {
+  return error.status === 401 || error.status === 403;
+}
+
 async function prepareAuthToken({ skipAuth, allowGuest }) {
   if (skipAuth) return null;
 
@@ -140,7 +160,8 @@ async function prepareAuthToken({ skipAuth, allowGuest }) {
     if (tokenStore.getRefreshToken()) {
       try {
         accessToken = await rotateAccessToken();
-      } catch {
+      } catch (error) {
+        if (!shouldInvalidate(error)) throw error;
         invalidateUserSession();
         accessToken = null;
       }
@@ -154,6 +175,7 @@ async function prepareAuthToken({ skipAuth, allowGuest }) {
     return accessToken;
   }
 
+  if (!allowGuest) return null;
   let guestToken = tokenStore.getGuestToken();
   if (allowGuest && (!guestToken || isJwtExpired(guestToken))) {
     guestToken = await refreshGuestToken();
@@ -174,17 +196,22 @@ export async function apiRequest(path, options = {}) {
       throw error;
     }
 
-    const hadAccessToken = Boolean(tokenStore.getAccessToken());
+    const currentAccessToken = tokenStore.getAccessToken();
+    if (currentAccessToken && currentAccessToken !== tokenToUse) {
+      return apiRequest(path, { ...options, _retried: true });
+    }
+    const hadAccessToken = Boolean(currentAccessToken);
     if (hadAccessToken && tokenStore.getRefreshToken()) {
       try {
         await rotateAccessToken();
-        return apiRequest(path, { ...options, _retried: true });
       } catch (refreshError) {
+        if (!shouldInvalidate(refreshError)) throw refreshError;
         invalidateUserSession();
         if (!allowGuest) {
           throw refreshError;
         }
       }
+      if (tokenStore.getAccessToken()) return apiRequest(path, { ...options, _retried: true });
     } else if (hadAccessToken) {
       invalidateUserSession();
       if (!allowGuest) {
@@ -192,7 +219,7 @@ export async function apiRequest(path, options = {}) {
       }
     }
 
-    if (allowGuest || tokenStore.getGuestToken()) {
+    if (allowGuest) {
       await refreshGuestToken();
       return apiRequest(path, { ...options, _retried: true });
     }
@@ -211,8 +238,8 @@ async function ensureValidAccessToken() {
     }
     try {
       accessToken = await rotateAccessToken();
-    } catch {
-      invalidateUserSession();
+    } catch (error) {
+      if (shouldInvalidate(error)) invalidateUserSession();
       return null;
     }
   }
