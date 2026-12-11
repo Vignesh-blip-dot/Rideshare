@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowDown, Send, ShieldAlert, X } from 'lucide-react';
+import { ArrowDown, Send, ShieldAlert, X } from 'lucide-react';
 import { messageApi } from '../../api/endpoints';
 import { useSocket } from '../../context/SocketContext';
 import { useToast } from '../../context/ToastContext';

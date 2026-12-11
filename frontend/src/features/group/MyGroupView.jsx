@@ -93,9 +93,6 @@ export function MyGroupView({
   const activeJourneyIdRef = useRef(null);
   const pendingLocationRef = useRef(null);
 
-  sharingLiveRef.current = sharingLive;
-  if (journey?._id && !sharingLiveRef.current) activeJourneyIdRef.current = journey._id;
-
   // Development-only GPS simulator state
   const [devPanelOpen, setDevPanelOpen] = useState(false);
   const [devOrganizerGpsMode, setDevOrganizerGpsMode] = useState('REAL'); // REAL | WITHIN | OUTSIDE | UNAVAILABLE
@@ -1115,8 +1112,12 @@ export function MyGroupView({
                           variant={devSimPlaying ? 'danger' : 'secondary'}
                           onClick={() => {
                             if (devSimPlaying) {
-                              setDevSimPlaying(false);
+                              stopLiveSharing(journey._id).catch(() => {});
                             } else {
+                              if (watchIdRef.current !== null) {
+                                navigator.geolocation.clearWatch(watchIdRef.current);
+                                watchIdRef.current = null;
+                              }
                               activeJourneyIdRef.current = journey._id;
                               sharingLiveRef.current = true;
                               setDevSimPlaying(true);
@@ -1127,7 +1128,7 @@ export function MyGroupView({
                           {devSimPlaying ? (
                             <>
                               <Square className="h-3.5 w-3.5" />
-                              Pause route sim
+                              Stop route simulation
                             </>
                           ) : (
                             <>
