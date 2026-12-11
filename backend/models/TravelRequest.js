@@ -92,7 +92,7 @@ travelRequestSchema.statics.STATUSES = Object.freeze({
 
 travelRequestSchema.index({ createdBy: 1, status: 1 });
 travelRequestSchema.index({ status: 1, expectedDeparture: 1 });
-travelRequestSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+travelRequestSchema.index({ status: 1, expiresAt: 1 });
 travelRequestSchema.index(
   { createdBy: 1 },
   {

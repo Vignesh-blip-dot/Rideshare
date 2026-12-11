@@ -14,7 +14,7 @@ const STATUS_META = {
 
 /**
  * Public, privacy-preserving live trip tracker rendered for /?trip=<token>.
- * Displays only pickup, destination, passenger count, status, and anonymized positions.
+ * Displays only pickup, destination, passenger count, status, and the link creator's shared position.
  */
 export function SharedTripView({ token, onExit }) {
   const [trip, setTrip] = useState(null);
@@ -67,7 +67,7 @@ export function SharedTripView({ token, onExit }) {
             </span>
             <div>
               <p className="text-sm font-extrabold leading-tight">Rideshare Live Trip</p>
-              <p className="text-[11px] font-medium text-slate-500">Privacy-safe shared view</p>
+              <p className="text-[11px] font-medium text-slate-500">Shared trip details</p>
             </div>
           </div>
           <Button size="sm" variant="outline" onClick={onExit}>
@@ -157,7 +157,7 @@ export function SharedTripView({ token, onExit }) {
               />
               <p className="mt-2.5 flex items-center gap-1.5 px-1 text-[11px] text-slate-500">
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
-                Only riders who opted into live sharing appear on this map. Names and personal data remain hidden.
+                This map shows the link creator’s position while they share it. Rider names are omitted.
               </p>
             </Card>
           </>

@@ -201,7 +201,9 @@ async function sendLinkEmailOtp(req, res) {
     );
   }
 
-  const result = await otpService.requestOtp({ channel: 'email', target: email });
+  const result = await otpService.requestOtp({
+    channel: 'email', target: email, purpose: 'link-email', subject: String(req.user._id),
+  });
 
   res.status(200).json({
     success: true,
@@ -220,7 +222,9 @@ async function verifyLinkEmailOtp(req, res) {
   const email = normalizeEmail(req.body?.email);
   const otp = req.body?.otp;
 
-  await otpService.verifyOtp({ channel: 'email', target: email, otp });
+  await otpService.verifyOtp({
+    channel: 'email', target: email, otp, purpose: 'link-email', subject: String(req.user._id),
+  });
 
   const existingOwner = await User.findOne({ email, _id: { $ne: req.user._id } });
   if (existingOwner) {

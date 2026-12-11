@@ -1,0 +1,40 @@
+name: Rideshare checks
+on:
+  push:
+    branches: [main, 'demo/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+      - name: Start local test replica set
+        run: |
+          docker run -d --name rideshare-mongo -p 127.0.0.1:27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for attempt in $(seq 1 30); do
+            docker exec rideshare-mongo mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok' && break
+            sleep 2
+          done
+          docker exec rideshare-mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+      - run: npm ci
+        working-directory: backend
+      - run: npm test
+        working-directory: backend
+        env:
+          RIDESHARE_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run lint && npm run build && node --test tests/*.test.js
+        working-directory: frontend

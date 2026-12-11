@@ -170,6 +170,6 @@ connectionRequestSchema.index(
     name: 'unique_pending_group_merge',
   }
 );
-connectionRequestSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+connectionRequestSchema.index({ status: 1, expiresAt: 1 });
 
 module.exports = mongoose.model('ConnectionRequest', connectionRequestSchema);

@@ -23,6 +23,10 @@ function emitToUser(userId, event, payload) {
   ioInstance.to(userRoom(userId)).emit(event, payload);
 }
 
+function removeGroupMember(userId, groupId) {
+  ioInstance?.in(userRoom(userId)).socketsLeave(groupRoom(groupId));
+}
+
 function emitToGroup(groupId, event, payload) {
   if (!ioInstance || !groupId) {
     return;
@@ -37,5 +41,6 @@ module.exports = {
   groupRoom,
   emitToUser,
   emitToGroup,
+  removeGroupMember,
 };
 

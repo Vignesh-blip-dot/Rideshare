@@ -105,7 +105,7 @@ export function ShareTripModal({ open, onClose, group, journey, totalPassengers 
       open={open}
       onClose={onClose}
       title="Share trip status"
-      subtitle="Share your pickup, destination, and a revocable live view with trusted contacts."
+      subtitle="Share the trip route and status with trusted contacts. The link shows your live location while you have sharing turned on."
     >
       <div className="space-y-4">
         <div className="rounded-2xl border border-emerald-950/10 bg-[#f6faf7] p-3.5 text-xs text-[#0b1f16]">

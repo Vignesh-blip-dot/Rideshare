@@ -130,11 +130,22 @@ const journeySchema = new Schema(
     shareLinks: {
       type: [shareLinkSchema],
       default: [],
+      select: false,
     },
   },
   {
     collection: 'journeys',
     timestamps: true,
+    toJSON: {
+      transform(_doc, result) {
+        delete result.shareLinks;
+        const { isRecent, LIVE_LOCATION_MAX_AGE_MS } = require('../utils/liveLocation');
+        result.memberLocations = (result.memberLocations || []).filter((location) =>
+          isRecent(location.updatedAt, LIVE_LOCATION_MAX_AGE_MS)
+        );
+        return result;
+      },
+    },
   }
 );
 

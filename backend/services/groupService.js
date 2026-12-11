@@ -5,11 +5,11 @@ const TravelRequest = require('../models/TravelRequest');
 const ConnectionRequest = require('../models/ConnectionRequest');
 const User = require('../models/User');
 const AppError = require('../utils/AppError');
-const { runWithOptionalTransaction } = require('../utils/transaction');
+const { runInTransaction } = require('../utils/transaction');
 const { isValidLngLat } = require('../models/schemas/locationSchema');
 const { haversineDistanceMeters } = require('../utils/geo');
 const { postSystemMessage } = require('./messageService');
-const { emitToGroup, emitToUser } = require('../socket/emitter');
+const { emitToGroup, emitToUser, removeGroupMember } = require('../socket/emitter');
 
 async function getUserDisplayName(userId) {
   if (!userId) return null;
@@ -24,7 +24,7 @@ function ensureValidId(id, label) {
 }
 
 async function createGroupFromRequest(userId, payload = {}) {
-  return runWithOptionalTransaction(async (session) => {
+  return runInTransaction(async (session) => {
     const opts = session ? { session } : {};
     const {
       travelRequestId,
@@ -143,7 +143,7 @@ async function getGroupById(userId, groupId) {
 async function leaveGroup(userId, groupId, { reopenRequest = false } = {}) {
   ensureValidId(groupId, 'groupId');
 
-  const result = await runWithOptionalTransaction(async (session) => {
+  const result = await runInTransaction(async (session) => {
     const opts = session ? { session } : {};
     const group = await TravelGroup.findById(groupId).session(session);
     if (!group) {
@@ -166,6 +166,7 @@ async function leaveGroup(userId, groupId, { reopenRequest = false } = {}) {
     for (const member of group.members) {
       if (member.status === 'ACTIVE' && String(member.userId) === String(userId)) {
         member.status = 'LEFT';
+        member.lastKnownLocation = null;
         leftMember = member;
       }
     }
@@ -217,6 +218,7 @@ async function leaveGroup(userId, groupId, { reopenRequest = false } = {}) {
     return { group, systemMessage, actorName, remainingUserIds };
   });
 
+  removeGroupMember(userId, groupId);
   const payload = {
     groupId: String(groupId),
     reason: 'MEMBER_LEFT',
@@ -237,7 +239,7 @@ async function leaveGroup(userId, groupId, { reopenRequest = false } = {}) {
 async function closeGroupMatching(userId, groupId) {
   ensureValidId(groupId, 'groupId');
 
-  const result = await runWithOptionalTransaction(async (session) => {
+  const result = await runInTransaction(async (session) => {
     const opts = session ? { session } : {};
     const group = await TravelGroup.findById(groupId).session(session);
     if (!group) {
@@ -290,7 +292,7 @@ async function closeGroupMatching(userId, groupId) {
 async function reopenGroupMatching(userId, groupId) {
   ensureValidId(groupId, 'groupId');
 
-  const result = await runWithOptionalTransaction(async (session) => {
+  const result = await runInTransaction(async (session) => {
     const opts = session ? { session } : {};
     const group = await TravelGroup.findById(groupId).session(session);
     if (!group) {
@@ -349,15 +351,15 @@ async function splitGroup(userId, groupId, { memberUserIds } = {}) {
 
   const targetIds = new Set(memberUserIds.map(String));
 
-  const result = await runWithOptionalTransaction(async (session) => {
+  const result = await runInTransaction(async (session) => {
     const opts = session ? { session } : {};
     const group = await TravelGroup.findById(groupId).session(session);
     if (!group) {
       throw new AppError(404, 'Travel group not found', 'GROUP_NOT_FOUND');
     }
 
-    if (!group.isActiveMember(userId)) {
-      throw new AppError(403, 'Only active group members can split the group', 'FORBIDDEN');
+    if (!group.isActiveMember(userId) || String(group.createdBy) !== String(userId)) {
+      throw new AppError(403, 'Only the group organizer can split the group', 'FORBIDDEN');
     }
 
     if (!['FORMING', 'READY'].includes(group.status)) {
@@ -368,7 +370,7 @@ async function splitGroup(userId, groupId, { memberUserIds } = {}) {
     const movingMembers = activeMembers.filter((m) => targetIds.has(String(m.userId)));
     const stayingMembers = activeMembers.filter((m) => !targetIds.has(String(m.userId)));
 
-    if (movingMembers.length === 0 || stayingMembers.length === 0) {
+    if (movingMembers.length !== targetIds.size || movingMembers.length === 0 || stayingMembers.length === 0) {
       throw new AppError(
         400,
         'Split must leave at least 1 active member in both groups',
@@ -380,13 +382,19 @@ async function splitGroup(userId, groupId, { memberUserIds } = {}) {
     for (const member of group.members) {
       if (member.status === 'ACTIVE' && targetIds.has(String(member.userId))) {
         member.status = 'LEFT';
+        member.lastKnownLocation = null;
       }
+    }
+
+    const originalOrganizerId = String(group.createdBy);
+    if (targetIds.has(originalOrganizerId)) {
+      group.createdBy = stayingMembers[0].userId;
     }
 
     const [splitGroupDoc] = await TravelGroup.create(
       [
         {
-          createdBy: movingMembers[0].userId,
+          createdBy: targetIds.has(originalOrganizerId) ? userId : movingMembers[0].userId,
           members: movingMembers.map((m) => ({
             userId: m.userId,
             travelRequestId: m.travelRequestId,
@@ -410,45 +418,43 @@ async function splitGroup(userId, groupId, { memberUserIds } = {}) {
     );
 
     const movedRequestIds = movingMembers.map((m) => m.travelRequestId);
-    await Promise.all([
-      group.save(opts),
-      TravelRequest.updateMany(
-        { _id: { $in: movedRequestIds }, status: 'MATCHED' },
-        { $set: { groupId: splitGroupDoc._id } },
-        opts
-      ),
-      ConnectionRequest.updateMany(
-        {
-          connectionType: 'GROUP_TO_GROUP',
-          status: 'PENDING',
-          $or: [{ sourceGroupId: group._id }, { travelGroupId: group._id }],
-        },
-        { $set: { status: 'CANCELLED' } },
-        opts
-      ),
-    ]);
+    await group.save(opts);
+    await TravelRequest.updateMany(
+      { _id: { $in: movedRequestIds }, status: 'MATCHED' },
+      { $set: { groupId: splitGroupDoc._id } },
+      opts
+    );
+    await ConnectionRequest.updateMany(
+      { status: 'PENDING', $or: [{ sourceGroupId: group._id }, { travelGroupId: group._id }] },
+      { $set: { status: 'CANCELLED' } },
+      opts
+    );
 
-    const [origMsg, splitMsg] = await Promise.all([
-      postSystemMessage(
-        group._id,
-        `Group split: ${movingMembers.length} member(s) moved to a new group.`,
-        session
-      ),
-      postSystemMessage(
-        splitGroupDoc._id,
-        `New group created from split with ${movingMembers.length} member(s).`,
-        session
-      ),
-    ]);
+    const origMsg = await postSystemMessage(
+      group._id,
+      `Group split: ${movingMembers.length} member(s) moved to a new group.`,
+      session
+    );
+    await postSystemMessage(
+      splitGroupDoc._id,
+      `New group created from split with ${movingMembers.length} member(s).`,
+      session
+    );
 
-    return { originalGroup: group, newGroup: splitGroupDoc, origMsg, splitMsg };
+    return { originalGroup: group, newGroup: splitGroupDoc, origMsg };
   });
 
+  for (const member of result.newGroup.members) {
+    removeGroupMember(member.userId, groupId);
+    emitToUser(member.userId, 'notification:group_updated', {
+      groupId: String(result.newGroup._id),
+      reason: 'GROUP_SPLIT',
+    });
+  }
   emitToGroup(groupId, 'chat:message', result.origMsg);
   emitToGroup(groupId, 'notification:group_updated', {
     groupId: String(groupId),
     reason: 'GROUP_SPLIT',
-    newGroupId: String(result.newGroup._id),
   });
 
   return { originalGroup: result.originalGroup, newGroup: result.newGroup };

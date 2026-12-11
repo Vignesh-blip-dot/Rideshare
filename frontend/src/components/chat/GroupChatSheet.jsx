@@ -147,6 +147,7 @@ export function GroupChatSheet({
       const oldestCreatedAt = messages[0]?.createdAt;
       const data = await messageApi.list(groupId, {
         before: oldestCreatedAt,
+        beforeId: messages[0]?._id,
         limit: 50,
       });
       const older = data?.messages || [];
@@ -177,35 +178,8 @@ export function GroupChatSheet({
 
     setSending(true);
     try {
-      let sentMessage = null;
-      if (socket && connected) {
-        sentMessage = await new Promise((resolve, reject) => {
-          let settled = false;
-          const timer = window.setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              reject(new Error('SOCKET_TIMEOUT'));
-            }
-          }, 3500);
-
-          socket.emit('chat:send', { groupId, text }, (ack) => {
-            if (settled) return;
-            settled = true;
-            window.clearTimeout(timer);
-            if (ack?.ok && ack.message) {
-              resolve(ack.message);
-            } else {
-              reject(new Error(ack?.error || 'SOCKET_SEND_FAILED'));
-            }
-          });
-        }).catch(async () => {
-          const res = await messageApi.send(groupId, text);
-          return res?.message;
-        });
-      } else {
-        const res = await messageApi.send(groupId, text);
-        sentMessage = res?.message;
-      }
+      const response = await messageApi.send(groupId, text);
+      const sentMessage = response?.message;
 
       if (sentMessage) {
         upsertMessage(sentMessage);

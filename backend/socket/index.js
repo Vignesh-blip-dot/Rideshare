@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const User = require('../models/User');
 const TravelGroup = require('../models/TravelGroup');
 const tokenService = require('../services/tokenService');
+const { authenticateAccessToken } = require('../middleware/authMiddleware');
 const messageService = require('../services/messageService');
 const journeyService = require('../services/journeyService');
 const { getCorsOptions } = require('../config/network');
@@ -37,13 +38,13 @@ function initSocketServer(httpServer) {
       }
 
       const payload = tokenService.verifyAccessToken(token);
-      const user = await User.findById(payload.sub);
+      const user = await authenticateAccessToken(token);
 
-      if (!user || !user.isActive || !user.emailVerified || !user.phone) {
+      if (!user || !user.isActive || !user.emailVerified || !user.phone || !user.profileCompleted) {
         return next(new Error('Verified email and mobile number required'));
       }
 
-      socket.user = user;
+      socket.data.expiresAt = payload.exp * 1000;
       socket.userId = String(user._id);
       return next();
     } catch {
@@ -51,17 +52,24 @@ function initSocketServer(httpServer) {
     }
   });
 
-  io.on('connection', async (socket) => {
+  io.on('connection', (socket) => {
     socket.join(userRoom(socket.userId));
+    const expiryTimer = setTimeout(() => socket.disconnect(true), Math.max(0, socket.data.expiresAt - Date.now()));
+    socket.once('disconnect', () => clearTimeout(expiryTimer));
 
-    try {
-      const activeGroup = await TravelGroup.findActiveGroupForUser(socket.userId);
-      if (activeGroup) {
-        socket.join(groupRoom(activeGroup._id));
+    // Apply current account status and the same rider requirements as the REST API.
+    socket.use(async (_packet, next) => {
+      try {
+        const user = await User.findById(socket.userId);
+        if (!user?.isActive || !user.emailVerified || !user.phone || !user.profileCompleted) {
+          socket.disconnect(true);
+          return;
+        }
+        next();
+      } catch {
+        next(new Error('Unable to verify rider session'));
       }
-    } catch (error) {
-      console.error('Socket auto-join group error:', error.message);
-    }
+    });
 
     socket.on('group:join', async (payload = {}, ack) => {
       try {
@@ -74,6 +82,11 @@ function initSocketServer(httpServer) {
           throw new Error('Not authorized for this group');
         }
         await socket.join(groupRoom(group._id));
+        const current = await TravelGroup.findById(groupId).select('members');
+        if (!current?.isActiveMember(socket.userId)) {
+          await socket.leave(groupRoom(group._id));
+          throw new Error('Not authorized for this group');
+        }
         if (typeof ack === 'function') {
           ack({ ok: true, groupId: String(group._id) });
         }
@@ -85,7 +98,7 @@ function initSocketServer(httpServer) {
     });
 
     socket.on('group:leave', async (payload = {}, ack) => {
-      if (payload.groupId) {
+      if (payload?.groupId) {
         await socket.leave(groupRoom(payload.groupId));
       }
       if (typeof ack === 'function') {
@@ -109,7 +122,7 @@ function initSocketServer(httpServer) {
         if (typeof ack === 'function') {
           ack({
             ok: false,
-            error: error.message,
+            error: error.statusCode && error.statusCode < 500 ? error.message : 'Unable to process chat message',
             code: error.code || 'CHAT_SEND_FAILED',
           });
         }
@@ -130,7 +143,7 @@ function initSocketServer(httpServer) {
         if (typeof ack === 'function') {
           ack({
             ok: false,
-            error: error.message,
+            error: error.statusCode && error.statusCode < 500 ? error.message : 'Unable to update location',
             code: error.code || 'LOCATION_UPDATE_FAILED',
           });
         }
@@ -150,7 +163,7 @@ function initSocketServer(httpServer) {
         if (typeof ack === 'function') {
           ack({
             ok: false,
-            error: error.message,
+            error: error.statusCode && error.statusCode < 500 ? error.message : 'Unable to stop location sharing',
             code: error.code || 'STOP_LOCATION_FAILED',
           });
         }

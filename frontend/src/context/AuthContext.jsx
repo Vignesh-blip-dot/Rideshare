@@ -35,7 +35,8 @@ export function AuthProvider({ children }) {
         setUser(null);
         await ensureGuestSession();
       }
-    } catch {
+    } catch (error) {
+      if (error.status !== 401 && error.status !== 403 && tokenStore.getAccessToken()) return;
       tokenStore.clearUserTokens();
       setUser(null);
       try {

@@ -4,6 +4,7 @@ const { emitToGroup } = require('../socket/emitter');
 async function getGroupMessages(req, res) {
   const messages = await messageService.getGroupMessages(req.user._id, req.params.id, {
     before: req.query.before,
+    beforeId: req.query.beforeId,
     limit: req.query.limit,
   });
 
